@@ -1,5 +1,21 @@
 # Usage Tracker notes
 
+## 2026-12-09: v1.5 renews an expired Claude login (committed, not released)
+
+- Problem: "Login expired" overnight. Cameron mostly uses the Claude desktop
+  app now; its chat has its own login. Only Claude Code sessions renew
+  `~/.claude/.credentials.json`, and the access token lasts 8 hours.
+- Cameron picked "the widget renews it itself" over a read-only "paused"
+  state. `ClaudeLogin` does it the way Claude Code does: POST
+  `platform.claude.com/v1/oauth/token` with Claude Code's client id, under
+  Claude Code's lock folders, re-read under the lock, atomic save.
+  `"renewLogin": false` turns it off.
+- Tested: lock wait, give-up and stale takeover on a scratch copy; one real
+  renewal (new token pair, 8 h expiry, every other field and all 13 MCP logins
+  kept, no locks or temp file left); restarted widget read usage fine after.
+- The running widget at `D:\Testing\Usage Tracker\UsageTracker.exe` is 1.5.
+- Next: Cameron's OK to push and release v1.5.0, then update the work PC.
+
 ## 2026-11-25: per-model weekly bars (Fable), v1.4 (released)
 
 - Added a row for each per-model weekly limit Anthropic reports, e.g. "Fable".

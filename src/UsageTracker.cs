@@ -27,8 +27,8 @@ using Microsoft.Win32;
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: AssemblyTitle("Usage Tracker")]
 [assembly: AssemblyProduct("Usage Tracker")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace UsageTracker
 {
@@ -232,16 +232,33 @@ namespace UsageTracker
     {
         public static string Get(string url, IDictionary<string, string> headers)
         {
+            return Send("GET", url, headers, null);
+        }
+
+        public static string PostJson(string url, string json)
+        {
+            return Send("POST", url, null, json);
+        }
+
+        static string Send(string method, string url, IDictionary<string, string> headers, string json)
+        {
             var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "GET";
+            req.Method = method;
             req.Timeout = 15000;
             req.ReadWriteTimeout = 15000;
-            req.UserAgent = "UsageTracker/1.1";
+            req.UserAgent = "UsageTracker/1.5";
             req.Accept = "application/json";
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             if (headers != null) foreach (var kv in headers) req.Headers[kv.Key] = kv.Value;
             try
             {
+                if (json != null)
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(json);
+                    req.ContentType = "application/json";
+                    req.ContentLength = bytes.Length;
+                    using (var rs = req.GetRequestStream()) rs.Write(bytes, 0, bytes.Length);
+                }
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     return sr.ReadToEnd();
@@ -467,20 +484,173 @@ namespace UsageTracker
 
     // ------------------------------------------------------------------ providers
 
+    // Renews Claude Code's login the way Claude Code does, for when no Claude Code session has run
+    // for 8 hours and the access token has expired. Each renewal replaces the refresh token, so the
+    // new pair must reach .credentials.json or Claude Code is signed out. To never race a Claude Code
+    // session, this holds the same two lock folders Claude Code holds while it renews
+    // (<claude dir>\.oauth_refresh.lock and <claude dir>.lock), re-reads the file under them, and
+    // only renews if the login on disk is still the expired one. Tokens are never logged.
+    static class ClaudeLogin
+    {
+        const string TokenUrl = "https://platform.claude.com/v1/oauth/token";
+        const string ClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";   // Claude Code's own client
+        public const string SignIn = "Claude login ended: sign in to Claude Code again";
+        static readonly object Gate = new object();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateDirectory(string path, IntPtr security);
+
+        // True if the access token is missing, expired, or expires within a minute.
+        public static bool Due(object root)
+        {
+            if (string.IsNullOrEmpty(Json.Str(root, "claudeAiOauth", "accessToken"))) return true;
+            double? exp = Json.Num(root, "claudeAiOauth", "expiresAt");
+            return exp.HasValue && Json.Epoch.AddMilliseconds(exp.Value) < DateTime.UtcNow.AddMinutes(1);
+        }
+
+        // Returns the credentials as they are after renewing (or after another process renewed).
+        // staleToken is the access token that failed; anything else in the file is taken as fresher.
+        public static object Renew(string credFile, string staleToken)
+        {
+            lock (Gate)
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(credFile));
+                string lockA = Path.Combine(dir, ".oauth_refresh.lock");
+                string lockB = dir.TrimEnd('\\', '/') + ".lock";
+                bool haveA = false, haveB = false;
+                try
+                {
+                    for (int attempt = 0; ; attempt++)
+                    {
+                        haveA = haveA || Take(lockA);
+                        haveB = haveA && (haveB || Take(lockB));
+                        if (haveA && haveB) break;
+                        if (attempt >= 8) throw new FetchException("Claude Code is renewing its login, trying again soon");
+                        Thread.Sleep(1500);
+                    }
+
+                    object root = Json.Parse(Paths.ReadShared(credFile));
+                    var oauth = Json.Get(root, "claudeAiOauth") as IDictionary<string, object>;
+                    if (oauth == null) throw new FetchException("Not signed in to Claude Code");
+                    string onDisk = Json.Str(oauth, "accessToken");
+                    if (!string.IsNullOrEmpty(onDisk) && onDisk != staleToken && !Due(root)) return root;
+
+                    string refresh = Json.Str(oauth, "refreshToken");
+                    if (string.IsNullOrEmpty(refresh)) throw new FetchException(SignIn);
+                    double? refreshExp = Json.Num(oauth, "refreshTokenExpiresAt");
+                    if (refreshExp.HasValue && Json.Epoch.AddMilliseconds(refreshExp.Value) < DateTime.UtcNow)
+                        throw new FetchException(SignIn);
+
+                    var req = new Dictionary<string, object> {
+                        { "grant_type", "refresh_token" }, { "refresh_token", refresh }, { "client_id", ClientId } };
+                    var scopes = Json.List(oauth, "scopes");
+                    if (scopes != null && scopes.Count > 0)
+                        req["scope"] = string.Join(" ", scopes.Cast<object>().Select(x => Convert.ToString(x, CultureInfo.InvariantCulture)));
+
+                    string body;
+                    try { body = Http.PostJson(TokenUrl, new JavaScriptSerializer().Serialize(req)); }
+                    catch (HttpError e)
+                    {
+                        if (e.Status == 400 || e.Status == 401 || e.Status == 403) throw new FetchException(SignIn);
+                        var fe = new FetchException(e.Status == 429
+                            ? "Rate limited renewing the Claude login, retrying later"
+                            : "Couldn't renew the Claude login (HTTP " + e.Status + ")");
+                        fe.RateLimited = e.Status == 429;
+                        fe.RetryAfter = e.RetryAfter;
+                        throw fe;
+                    }
+
+                    object resp = Json.Parse(body);
+                    string access = Json.Str(resp, "access_token");
+                    double? life = Json.Num(resp, "expires_in");
+                    if (string.IsNullOrEmpty(access) || !life.HasValue) throw new FetchException("Unexpected reply renewing the Claude login");
+                    long now = (long)(DateTime.UtcNow - Json.Epoch).TotalMilliseconds;
+                    oauth["accessToken"] = access;
+                    oauth["refreshToken"] = Json.Str(resp, "refresh_token") ?? refresh;
+                    oauth["expiresAt"] = now + (long)(life.Value * 1000);
+                    double? refreshLife = Json.Num(resp, "refresh_token_expires_in");
+                    if (refreshLife.HasValue) oauth["refreshTokenExpiresAt"] = now + (long)(refreshLife.Value * 1000);
+                    string granted = Json.Str(resp, "scope");
+                    if (!string.IsNullOrEmpty(granted))
+                        oauth["scopes"] = granted.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+
+                    Save(credFile, new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 }.Serialize(root));
+                    return root;
+                }
+                finally
+                {
+                    if (haveB) Release(lockB);
+                    if (haveA) Release(lockA);
+                }
+            }
+        }
+
+        // A lock is a folder: creating it takes the lock. One untouched for 60 s is stale (Claude Code
+        // touches its lock every 5 s while renewing), so it's cleared and taken.
+        static bool Take(string path)
+        {
+            if (CreateDirectory(path, IntPtr.Zero)) return true;
+            try
+            {
+                if (Directory.Exists(path) && DateTime.UtcNow - Directory.GetLastWriteTimeUtc(path) > TimeSpan.FromSeconds(60))
+                {
+                    Directory.Delete(path, true);
+                    return CreateDirectory(path, IntPtr.Zero);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static void Release(string path)
+        {
+            try { Directory.Delete(path, true); } catch { }
+        }
+
+        // The renewed tokens exist only in memory until this succeeds, so it tries hard: write a temp
+        // file and swap it in, falling back to writing in place.
+        static void Save(string path, string json)
+        {
+            string tmp = path + ".usagetracker.tmp";
+            Exception last = null;
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                    try { File.Replace(tmp, path, null); }
+                    catch (IOException)
+                    {
+                        File.WriteAllText(path, json, new UTF8Encoding(false));
+                        File.Delete(tmp);
+                    }
+                    return;
+                }
+                catch (Exception ex) { last = ex; Thread.Sleep(400); }
+            }
+            try { File.Delete(tmp); } catch { }
+            Paths.Log("Claude: renewed the login but couldn't save it: " + last.Message);
+            throw new FetchException(SignIn);
+        }
+    }
+
     // Claude (Pro/Max): reads Claude Code's OAuth login and asks the same usage endpoint /usage uses.
-    // Read-only: it never refreshes or rewrites the token, so it can't sign Claude Code out.
+    // When the login has expired (no Claude Code session for 8 hours), it renews it the way Claude
+    // Code does (see ClaudeLogin); "renewLogin": false in config.json turns that off.
     class ClaudeProvider : Provider
     {
         const string Url = "https://api.anthropic.com/api/oauth/usage";
         const string Expired = "Login expired: open Claude Code to renew it";
         readonly string credPath;
         readonly string usageFile;
+        readonly bool renew;
 
-        public ClaudeProvider(string name, string credentials, string usageFile)
+        public ClaudeProvider(string name, string credentials, string usageFile, bool renew)
         {
             Name = name;
             credPath = credentials;
             this.usageFile = usageFile;
+            this.renew = renew;
             Accent = Color.FromArgb(217, 119, 87);
         }
 
@@ -500,29 +670,44 @@ namespace UsageTracker
             string f = CredFile();
             if (!File.Exists(f)) throw new FetchException("Not signed in to Claude Code");
             object root = Json.Parse(Paths.ReadShared(f));
-            string token = Json.Str(root, "claudeAiOauth", "accessToken");
-            if (string.IsNullOrEmpty(token)) throw new FetchException("Not signed in to Claude Code");
-            double? exp = Json.Num(root, "claudeAiOauth", "expiresAt");
-            if (exp.HasValue && Json.Epoch.AddMilliseconds(exp.Value) < DateTime.UtcNow) throw new FetchException(Expired);
-
-            string body;
-            try
+            if (Json.Get(root, "claudeAiOauth") == null) throw new FetchException("Not signed in to Claude Code");
+            bool renewed = false;
+            if (ClaudeLogin.Due(root))
             {
-                body = Http.Get(Url, new Dictionary<string, string> {
-                    { "Authorization", "Bearer " + token },
-                    { "anthropic-beta", "oauth-2025-04-20" } });
+                if (!renew) throw new FetchException(Expired);
+                root = ClaudeLogin.Renew(f, Json.Str(root, "claudeAiOauth", "accessToken"));
+                renewed = true;
             }
-            catch (HttpError e)
+
+            string body = null;
+            while (body == null)
             {
-                if (e.Status == 401 || e.Status == 403) throw new FetchException(Expired);
-                if (e.Status == 429)
+                string token = Json.Str(root, "claudeAiOauth", "accessToken");
+                try
                 {
-                    var fe = new FetchException("Rate limited by Anthropic, retrying later");
-                    fe.RateLimited = true;
-                    fe.RetryAfter = e.RetryAfter;
-                    throw fe;
+                    body = Http.Get(Url, new Dictionary<string, string> {
+                        { "Authorization", "Bearer " + token },
+                        { "anthropic-beta", "oauth-2025-04-20" } });
                 }
-                throw new FetchException("Anthropic API error " + e.Status);
+                catch (HttpError e)
+                {
+                    // A 401 on a token that looked valid: renew once (or pick up one another process saved).
+                    if (e.Status == 401 && renew && !renewed)
+                    {
+                        root = ClaudeLogin.Renew(f, token);
+                        renewed = true;
+                        continue;
+                    }
+                    if (e.Status == 401 || e.Status == 403) throw new FetchException(renew ? ClaudeLogin.SignIn : Expired);
+                    if (e.Status == 429)
+                    {
+                        var fe = new FetchException("Rate limited by Anthropic, retrying later");
+                        fe.RateLimited = true;
+                        fe.RetryAfter = e.RetryAfter;
+                        throw fe;
+                    }
+                    throw new FetchException("Anthropic API error " + e.Status);
+                }
             }
 
             object o = Json.Parse(body);
@@ -855,7 +1040,8 @@ namespace UsageTracker
             string type = (Json.Str(o, "type") ?? "").Trim().ToLowerInvariant();
             string name = Json.Str(o, "name");
             Provider p;
-            if (type == "claude") p = new ClaudeProvider(name ?? "Claude", Json.Str(o, "credentials"), Json.Str(o, "usageFile"));
+            if (type == "claude") p = new ClaudeProvider(name ?? "Claude", Json.Str(o, "credentials"), Json.Str(o, "usageFile"),
+                Json.Bool(o, "renewLogin") ?? true);
             else if (type == "codex" || type == "chatgpt") p = new CodexProvider(name ?? "Codex", Json.Str(o, "codexPath"), Json.Str(o, "codexHome"));
             else if (type == "command") p = new CommandProvider(name ?? "Agent", Json.Str(o, "command"));
             else p = new BrokenProvider(name ?? (type.Length > 0 ? type : "?"), "Unknown provider type \"" + type + "\"");

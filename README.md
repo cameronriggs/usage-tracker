@@ -111,7 +111,7 @@ and optional `"enabled": false` to hide it without deleting it.
 
 | type | Where the numbers come from | Extra options |
 | --- | --- | --- |
-| `claude` | Claude Code's login (`~/.claude/.credentials.json`) and Anthropic's usage endpoint, the same data `/usage` shows. Covers claude.ai and Claude Code, since they share limits. A weekly limit on one model (such as Fable) gets its own row, labeled with the model's name. | `credentials`: path to another account's `.credentials.json`. `usageFile`: also save the numbers to this JSON file (see below) |
+| `claude` | Claude Code's login (`~/.claude/.credentials.json`) and Anthropic's usage endpoint, the same data `/usage` shows. Covers claude.ai and Claude Code, since they share limits. A weekly limit on one model (such as Fable) gets its own row, labeled with the model's name. | `credentials`: path to another account's `.credentials.json`. `renewLogin`: `false` to never renew an expired login (see Privacy). `usageFile`: also save the numbers to this JSON file (see below) |
 | `codex` | Runs `codex app-server` and asks it for `account/rateLimits/read`. These are your ChatGPT plan's Codex limits. Finds Codex in the VS Code extension, or on PATH. | `codexPath`: a specific `codex.exe`. `codexHome`: a different `CODEX_HOME` (second account) |
 | `command` | Any command that prints JSON. Use it for agents without built-in support. | `command`: run with `cmd /c`, from this folder |
 
@@ -156,10 +156,15 @@ Anthropic didn't report is `null`. Failed checks leave the file alone, so
 
 ## Privacy and safety
 
-- The Claude token is read from disk and sent only to `api.anthropic.com`. The
-  widget never refreshes or rewrites it, so it can't sign Claude Code out. If
-  Claude Code hasn't run for a few hours the token expires and the widget says
-  so; opening Claude Code fixes it.
+- The Claude login is read from Claude Code's `.credentials.json`. The access
+  token goes only to `api.anthropic.com`, and is never logged.
+- Claude Code renews that login while you use it, and each renewal lasts 8
+  hours. If no Claude Code session runs for that long (the Claude desktop app's
+  chat doesn't count, it has its own login), the widget renews it the same way
+  Claude Code does, at `platform.claude.com`, and saves it back to the file. It
+  takes the same lock Claude Code takes while renewing, so the two never clash.
+  Set `"renewLogin": false` on the provider to keep the widget read-only; then an
+  expired login shows as an error until a Claude Code session runs.
 - Codex handles its own login. The widget never sees the token.
 - Anthropic's usage endpoint isn't a public API. If it changes, the Claude row
   will show an error until the code is updated.

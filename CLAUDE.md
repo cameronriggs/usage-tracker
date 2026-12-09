@@ -19,8 +19,14 @@ provider has one. Public repo
   the allowance). Five calls in ten minutes got a 429 on 2026-11-10.
 - Small icon frames must stay 32-bit bitmaps, not PNG: .NET Framework's `Icon`
   class reads small PNG frames as noise (the tray icon uses it).
-- Never print or log the Claude token, and never refresh or rewrite
-  `.credentials.json`: rotating its refresh token can sign Claude Code out.
+- Never print or log the Claude tokens. `ClaudeLogin` renews an expired login
+  (since 1.5): each renewal replaces the refresh token, so the new pair must
+  reach `.credentials.json` or Claude Code is signed out. It holds Claude Code's
+  own lock folders (`~/.claude/.oauth_refresh.lock` and `~/.claude.lock`),
+  re-reads the file under them, and renews only if the login on disk is still
+  the expired one. The token URL and client id come from Claude Code's binary
+  (`~/.local/bin/claude.exe`, search `TOKEN_URL`); recheck them there if renewals
+  start failing.
 
 ## How the layouts work
 
